@@ -1,426 +1,98 @@
+// 如果启用了 mkl 特性，导入 Intel MKL 库
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;
 
+// 如果启用了 accelerate 特性，导入 Accelerate 库（用于苹果设备上的性能优化）
 #[cfg(feature = "accelerate")]
 extern crate accelerate_src;
 
-use clap::{Parser, ValueEnum};
-use std::io::Write;
-use tokenizers::Tokenizer;
+// 导入必要的库
+use clap::Parser; // 用于解析命令行参数
+use std::io::Write; // 用于标准输出的刷新操作
+use tokenizers::Tokenizer; // 用于文本分词的库
 
-use candle::quantized::{ggml_file, gguf_file};
-use candle::Tensor;
-use candle_transformers::generation::{LogitsProcessor, Sampling};
+// 导入 candle 相关的库（用于机器学习模型的运行）
+use candle::quantized::{ggml_file, gguf_file}; // 用于读取量化模型
+use candle::Tensor; // 张量类型，模型的基本数据结构
+use candle_transformers::generation::{LogitsProcessor, Sampling}; // 用于文本生成和采样
 
-use candle_examples::token_output_stream::TokenOutputStream;
-use candle_transformers::models::quantized_llama as model;
-use model::ModelWeights;
+// 导入模型相关的库
+use candle_examples::token_output_stream::TokenOutputStream; // 用于从模型输出生成文本
+use candle_transformers::models::quantized_llama as model; // 量化版 LLaMA 模型
+use model::ModelWeights; // 模型权重结构
 
+// 定义常量
+// 本地模型目录路径
+const SMOLLM2_LOCAL_DIR: &str = "/Llama_Smollm2-360M-GGUF";
+// 模型文件名
+const SMOLLM2_MODEL_FILE: &str = "smollm2-360m-instruct-q8_0.gguf";
+// 分词器文件名
+const SMOLLM2_TOKENIZER_FILE: &str = "smollm2-360m_tokenizer.json";
+// 默认提示文本
 const DEFAULT_PROMPT: &str = "My favorite theorem is ";
 
+// 定义提示类型枚举
 #[derive(Debug)]
 enum Prompt {
-    Interactive,
-    Chat,
-    One(String),
+    Interactive, // 交互式模式，不保留历史记录
+    Chat,        // 聊天模式，保留历史记录
+    One(String), // 单次提示，接收一个字符串
 }
 
-#[derive(Clone, Debug, Copy, PartialEq, Eq, ValueEnum)]
-enum Which {
-    #[value(name = "7b")]
-    L7b,
-    #[value(name = "13b")]
-    L13b,
-    #[value(name = "70b")]
-    L70b,
-    #[value(name = "7b-chat")]
-    L7bChat,
-    #[value(name = "13b-chat")]
-    L13bChat,
-    #[value(name = "70b-chat")]
-    L70bChat,
-    #[value(name = "7b-code")]
-    L7bCode,
-    #[value(name = "13b-code")]
-    L13bCode,
-    #[value(name = "32b-code")]
-    L34bCode,
-    #[value(name = "7b-leo")]
-    Leo7b,
-    #[value(name = "13b-leo")]
-    Leo13b,
-    #[value(name = "7b-mistral")]
-    Mistral7b,
-    #[value(name = "7b-mistral-instruct")]
-    Mistral7bInstruct,
-    #[value(name = "7b-mistral-instruct-v0.2")]
-    Mistral7bInstructV02,
-    #[value(name = "7b-zephyr-a")]
-    Zephyr7bAlpha,
-    #[value(name = "7b-zephyr-b")]
-    Zephyr7bBeta,
-    #[value(name = "7b-open-chat-3.5")]
-    OpenChat35,
-    #[value(name = "7b-starling-a")]
-    Starling7bAlpha,
-    #[value(name = "mixtral")]
-    Mixtral,
-    #[value(name = "mixtral-instruct")]
-    MixtralInstruct,
-    #[value(name = "llama3-8b")]
-    L8b,
-    #[value(name = "phi3")]
-    Phi3,
-    #[value(name = "SmoLM2-360M-Instruct")]
-    SmolLM2_360MInstruct,
-    #[value(name = "SmoLM2-1.7B-Instruct")]
-    SmolLM2_1BInstruct,
-    #[value(name = "deepseekr1-llama8b")]
-    DeepseekR1Llama8b,
-}
-
-impl Which {
-    fn is_mistral(&self) -> bool {
-        match self {
-            Self::L7b
-            | Self::L13b
-            | Self::L70b
-            | Self::L7bChat
-            | Self::L13bChat
-            | Self::L70bChat
-            | Self::L7bCode
-            | Self::L13bCode
-            | Self::L34bCode
-            | Self::Leo7b
-            | Self::Leo13b
-            | Self::L8b
-            | Self::Phi3
-            | Self::SmolLM2_1BInstruct
-            | Self::SmolLM2_360MInstruct
-            | Self::DeepseekR1Llama8b => false,
-            // Zephyr and OpenChat are fine tuned versions of mistral and should be treated in the
-            // same way. Starling is a fine tuned version of OpenChat.
-            Self::OpenChat35
-            | Self::Starling7bAlpha
-            | Self::Zephyr7bAlpha
-            | Self::Zephyr7bBeta
-            | Self::Mixtral
-            | Self::MixtralInstruct
-            | Self::Mistral7b
-            | Self::Mistral7bInstruct
-            | Self::Mistral7bInstructV02 => true,
-        }
-    }
-
-    fn is_zephyr(&self) -> bool {
-        match self {
-            Self::L7b
-            | Self::L13b
-            | Self::L70b
-            | Self::L7bChat
-            | Self::L13bChat
-            | Self::L70bChat
-            | Self::L7bCode
-            | Self::L13bCode
-            | Self::L34bCode
-            | Self::Leo7b
-            | Self::Leo13b
-            | Self::Mixtral
-            | Self::MixtralInstruct
-            | Self::Mistral7b
-            | Self::Mistral7bInstruct
-            | Self::Mistral7bInstructV02
-            | Self::OpenChat35
-            | Self::Starling7bAlpha
-            | Self::L8b
-            | Self::SmolLM2_1BInstruct
-            | Self::SmolLM2_360MInstruct
-            | Self::Phi3
-            | Self::DeepseekR1Llama8b => false,
-            Self::Zephyr7bAlpha | Self::Zephyr7bBeta => true,
-        }
-    }
-
-    fn is_open_chat(&self) -> bool {
-        match self {
-            Self::L7b
-            | Self::L13b
-            | Self::L70b
-            | Self::L7bChat
-            | Self::L13bChat
-            | Self::L70bChat
-            | Self::L7bCode
-            | Self::L13bCode
-            | Self::L34bCode
-            | Self::Leo7b
-            | Self::Leo13b
-            | Self::Mixtral
-            | Self::MixtralInstruct
-            | Self::Mistral7b
-            | Self::Mistral7bInstruct
-            | Self::Mistral7bInstructV02
-            | Self::Zephyr7bAlpha
-            | Self::Zephyr7bBeta
-            | Self::L8b
-            | Self::SmolLM2_1BInstruct
-            | Self::SmolLM2_360MInstruct
-            | Self::Phi3
-            | Self::DeepseekR1Llama8b => false,
-            Self::OpenChat35 | Self::Starling7bAlpha => true,
-        }
-    }
-
-    fn is_deepseek(&self) -> bool {
-        match self {
-            Self::L7b
-            | Self::L13b
-            | Self::L70b
-            | Self::L7bChat
-            | Self::L13bChat
-            | Self::L70bChat
-            | Self::L7bCode
-            | Self::L13bCode
-            | Self::L34bCode
-            | Self::Leo7b
-            | Self::Leo13b
-            | Self::Mixtral
-            | Self::MixtralInstruct
-            | Self::Mistral7b
-            | Self::Mistral7bInstruct
-            | Self::Mistral7bInstructV02
-            | Self::Zephyr7bAlpha
-            | Self::Zephyr7bBeta
-            | Self::L8b
-            | Self::SmolLM2_1BInstruct
-            | Self::SmolLM2_360MInstruct
-            | Self::Phi3
-            | Self::OpenChat35
-            | Self::Starling7bAlpha => false,
-            Self::DeepseekR1Llama8b => true,
-        }
-    }
-    fn tokenizer_repo(&self) -> &'static str {
-        match self {
-            Self::L7b
-            | Self::L13b
-            | Self::L70b
-            | Self::L7bChat
-            | Self::L13bChat
-            | Self::L70bChat
-            | Self::L7bCode
-            | Self::L13bCode
-            | Self::L34bCode => "hf-internal-testing/llama-tokenizer",
-            Self::Leo7b => "LeoLM/leo-hessianai-7b",
-            Self::Leo13b => "LeoLM/leo-hessianai-13b",
-            Self::Mixtral => "mistralai/Mixtral-8x7B-v0.1",
-            Self::MixtralInstruct => "mistralai/Mixtral-8x7B-Instruct-v0.1",
-            Self::Mistral7b
-            | Self::Mistral7bInstruct
-            | Self::Mistral7bInstructV02
-            | Self::Zephyr7bAlpha
-            | Self::Zephyr7bBeta => "mistralai/Mistral-7B-v0.1",
-            Self::OpenChat35 => "openchat/openchat_3.5",
-            Self::Starling7bAlpha => "berkeley-nest/Starling-LM-7B-alpha",
-            Self::L8b => "meta-llama/Meta-Llama-3-8B",
-            Self::Phi3 => "microsoft/Phi-3-mini-4k-instruct",
-            Self::SmolLM2_360MInstruct => "HuggingFaceTB/SmolLM2-360M-Instruct",
-            Self::SmolLM2_1BInstruct => "HuggingFaceTB/SmolLM2-1.7B-Instruct",
-            Self::DeepseekR1Llama8b => "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
-        }
-    }
-}
-
+// 定义命令行参数结构
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// GGML/GGUF file to load, typically a .bin/.gguf file generated by the quantize command from llama.cpp
-    #[arg(long)]
-    model: Option<String>,
-
-    /// The initial prompt, use 'interactive' for entering multiple prompts in an interactive way
-    /// and 'chat' for an interactive model where history of previous prompts and generated tokens
-    /// is preserved.
+    /// 初始提示文本，可以使用 'interactive' 进入交互模式，或使用 'chat' 进入聊天模式
     #[arg(long)]
     prompt: Option<String>,
 
-    /// The length of the sample to generate (in tokens).
-    #[arg(short = 'n', long, default_value_t = 1000)]
+    /// 要生成的样本长度（以标记数计算）
+    #[arg(short = 'n', long, default_value_t = 8000)]
     sample_len: usize,
 
-    /// The tokenizer config in json format.
-    #[arg(long)]
-    tokenizer: Option<String>,
-
-    /// The temperature used to generate samples, use 0 for greedy sampling.
+    /// 用于生成样本的温度，使用 0 表示贪婪采样（总是选择概率最高的标记）
     #[arg(long, default_value_t = 0.8)]
     temperature: f64,
 
-    /// Nucleus sampling probability cutoff.
+    /// 核采样概率截断值（Top-p 采样）
     #[arg(long)]
     top_p: Option<f64>,
 
-    /// Only sample among the top K samples.
-    #[arg(long)]
-    top_k: Option<usize>,
-
-    /// The seed to use when generating random samples.
+    /// 生成随机样本时使用的种子
     #[arg(long, default_value_t = 299792458)]
     seed: u64,
 
-    /// Enable tracing (generates a trace-timestamp.json file).
+    /// 启用跟踪（生成 trace-timestamp.json 文件，用于性能分析）
     #[arg(long)]
     tracing: bool,
 
-    /// Display the token for the specified prompt.
+    /// 显示指定提示的标记
     #[arg(long)]
     verbose_prompt: bool,
 
-    /// Process prompt elements separately.
+    /// 是否分别处理提示元素
     #[arg(long)]
     split_prompt: bool,
 
-    /// Run on CPU rather than GPU even if a GPU is available.
+    /// 即使 GPU 可用，也在 CPU 上运行
     #[arg(long)]
     cpu: bool,
 
-    /// Penalty to be applied for repeating tokens, 1. means no penalty.
+    /// 应用于重复标记的惩罚，1.0 表示无惩罚
     #[arg(long, default_value_t = 1.1)]
     repeat_penalty: f32,
 
-    /// The context size to consider for the repeat penalty.
+    /// 考虑重复惩罚的上下文大小（检查最近多少个标记）
     #[arg(long, default_value_t = 64)]
     repeat_last_n: usize,
 
-    /// The model size to use.
-    #[arg(long, default_value = "7b")]
-    which: Which,
-
-    /// Group-Query Attention, use 8 for the 70B version of LLaMAv2.
-    #[arg(long)]
-    gqa: Option<usize>,
-
-    /// Use the slower dmmv cuda kernel.
-    #[arg(long)]
-    force_dmmv: bool,
+    /// 限制生成的token数量，达到该数量才会结束输出
+    #[arg(long, required = true)]
+    limited_length: usize,
 }
 
-impl Args {
-    fn tokenizer(&self) -> anyhow::Result<Tokenizer> {
-        let tokenizer_path = match &self.tokenizer {
-            Some(config) => std::path::PathBuf::from(config),
-            None => {
-                let api = hf_hub::api::sync::Api::new()?;
-                let repo = self.which.tokenizer_repo();
-                let api = api.model(repo.to_string());
-                api.get("tokenizer.json")?
-            }
-        };
-        Tokenizer::from_file(tokenizer_path).map_err(anyhow::Error::msg)
-    }
-
-    fn model(&self) -> anyhow::Result<std::path::PathBuf> {
-        let model_path = match &self.model {
-            Some(config) => std::path::PathBuf::from(config),
-            None => {
-                let (repo, filename) = match self.which {
-                    Which::L7b => ("TheBloke/Llama-2-7B-GGML", "llama-2-7b.ggmlv3.q4_0.bin"),
-                    Which::L13b => ("TheBloke/Llama-2-13B-GGML", "llama-2-13b.ggmlv3.q4_0.bin"),
-                    Which::L70b => ("TheBloke/Llama-2-70B-GGML", "llama-2-70b.ggmlv3.q4_0.bin"),
-                    Which::L7bChat => (
-                        "TheBloke/Llama-2-7B-Chat-GGML",
-                        "llama-2-7b-chat.ggmlv3.q4_0.bin",
-                    ),
-                    Which::L13bChat => (
-                        "TheBloke/Llama-2-13B-Chat-GGML",
-                        "llama-2-13b-chat.ggmlv3.q4_0.bin",
-                    ),
-                    Which::L70bChat => (
-                        "TheBloke/Llama-2-70B-Chat-GGML",
-                        "llama-2-70b-chat.ggmlv3.q4_0.bin",
-                    ),
-                    Which::L7bCode => ("TheBloke/CodeLlama-7B-GGUF", "codellama-7b.Q8_0.gguf"),
-                    Which::L13bCode => ("TheBloke/CodeLlama-13B-GGUF", "codellama-13b.Q8_0.gguf"),
-                    Which::L34bCode => ("TheBloke/CodeLlama-34B-GGUF", "codellama-34b.Q8_0.gguf"),
-                    Which::Leo7b => (
-                        "TheBloke/leo-hessianai-7B-GGUF",
-                        "leo-hessianai-7b.Q4_K_M.gguf",
-                    ),
-                    Which::Leo13b => (
-                        "TheBloke/leo-hessianai-13B-GGUF",
-                        "leo-hessianai-13b.Q4_K_M.gguf",
-                    ),
-                    Which::Mixtral => (
-                        "TheBloke/Mixtral-8x7B-v0.1-GGUF",
-                        "mixtral-8x7b-v0.1.Q4_K_M.gguf",
-                    ),
-                    Which::MixtralInstruct => (
-                        "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF",
-                        "mixtral-8x7b-instruct-v0.1.Q4_K_M.gguf",
-                    ),
-                    Which::Mistral7b => (
-                        "TheBloke/Mistral-7B-v0.1-GGUF",
-                        "mistral-7b-v0.1.Q4_K_S.gguf",
-                    ),
-                    Which::Mistral7bInstruct => (
-                        "TheBloke/Mistral-7B-Instruct-v0.1-GGUF",
-                        "mistral-7b-instruct-v0.1.Q4_K_S.gguf",
-                    ),
-                    Which::Mistral7bInstructV02 => (
-                        "TheBloke/Mistral-7B-Instruct-v0.2-GGUF",
-                        "mistral-7b-instruct-v0.2.Q4_K_S.gguf",
-                    ),
-                    Which::Zephyr7bAlpha => (
-                        "TheBloke/zephyr-7B-alpha-GGUF",
-                        "zephyr-7b-alpha.Q4_K_M.gguf",
-                    ),
-                    Which::Zephyr7bBeta => {
-                        ("TheBloke/zephyr-7B-beta-GGUF", "zephyr-7b-beta.Q4_K_M.gguf")
-                    }
-                    Which::OpenChat35 => ("TheBloke/openchat_3.5-GGUF", "openchat_3.5.Q4_K_M.gguf"),
-                    Which::Starling7bAlpha => (
-                        "TheBloke/Starling-LM-7B-alpha-GGUF",
-                        "starling-lm-7b-alpha.Q4_K_M.gguf",
-                    ),
-                    // TODO: swap to TheBloke model when available
-                    Which::L8b => (
-                        "QuantFactory/Meta-Llama-3-8B-GGUF",
-                        "Meta-Llama-3-8B.Q4_K_S.gguf",
-                    ),
-                    Which::Phi3 => (
-                        "microsoft/Phi-3-mini-4k-instruct-gguf",
-                        "Phi-3-mini-4k-instruct-q4.gguf",
-                    ),
-                    Which::SmolLM2_360MInstruct => (
-                        "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF",
-                        "smollm2-360m-instruct-q8_0.gguf",
-                    ),
-                    Which::SmolLM2_1BInstruct => (
-                        "HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF",
-                        "smollm2-1.7b-instruct-q4_k_m.gguf",
-                    ),
-                    Which::DeepseekR1Llama8b => (
-                        "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
-                        "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
-                    ),
-                };
-                let revision = if self.which == Which::Phi3 {
-                    "5eef2ce24766d31909c0b269fe90c817a8f263fb"
-                } else {
-                    "main"
-                };
-                let api = hf_hub::api::sync::Api::new()?;
-                api.repo(hf_hub::Repo::with_revision(
-                    repo.to_string(),
-                    hf_hub::RepoType::Model,
-                    revision.to_string(),
-                ))
-                .get(filename)?
-            }
-        };
-        Ok(model_path)
-    }
-}
-
+// 格式化大小函数：将字节大小转换为更易读的格式（B, KB, MB, GB）
 fn format_size(size_in_bytes: usize) -> String {
     if size_in_bytes < 1_000 {
         format!("{}B", size_in_bytes)
@@ -433,18 +105,24 @@ fn format_size(size_in_bytes: usize) -> String {
     }
 }
 
+// 主函数
 fn main() -> anyhow::Result<()> {
+    // 导入用于性能分析的库
     use tracing_chrome::ChromeLayerBuilder;
     use tracing_subscriber::prelude::*;
 
+    // 解析命令行参数
     let args = Args::parse();
 
+    // 设置 CUDA 相关选项（如果启用了 CUDA 特性）
     #[cfg(feature = "cuda")]
-    candle::quantized::cuda::set_force_dmmv(args.force_dmmv);
+    candle::quantized::cuda::set_force_dmmv(false);
 
+    // 设置 GEMM 精度选项（用于矩阵乘法）
     candle::cuda::set_gemm_reduced_precision_f16(true);
     candle::cuda::set_gemm_reduced_precision_bf16(true);
 
+    // 如果开启了跟踪，初始化 Chrome 跟踪层
     let _guard = if args.tracing {
         let (chrome_layer, guard) = ChromeLayerBuilder::new().build();
         tracing_subscriber::registry().with(chrome_layer).init();
@@ -453,135 +131,112 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
+    // 打印硬件特性支持情况
     println!(
         "avx: {}, neon: {}, simd128: {}, f16c: {}",
-        candle::utils::with_avx(),
-        candle::utils::with_neon(),
-        candle::utils::with_simd128(),
-        candle::utils::with_f16c()
+        candle::utils::with_avx(),     // 是否支持 AVX 指令集
+        candle::utils::with_neon(),    // 是否支持 NEON 指令集
+        candle::utils::with_simd128(), // 是否支持 SIMD128 指令集
+        candle::utils::with_f16c()     // 是否支持 F16C 指令集
     );
+
+    // 打印生成参数信息
     println!(
         "temp: {:.2} repeat-penalty: {:.2} repeat-last-n: {}",
         args.temperature, args.repeat_penalty, args.repeat_last_n
     );
 
-    let model_path = args.model()?;
-    let mut file = std::fs::File::open(&model_path)?;
+    // 设置模型路径
+    let model_path =
+        std::path::PathBuf::from(format!("{}/{}", SMOLLM2_LOCAL_DIR, SMOLLM2_MODEL_FILE));
+    println!("正在从本地路径加载模型: {:?}", model_path);
+
+    // 记录加载开始时间
     let start = std::time::Instant::now();
+
+    // 打开模型文件
+    let mut file = std::fs::File::open(&model_path)?;
+
+    // 获取运行设备（CPU 或 GPU）
     let device = candle_examples::device(args.cpu)?;
 
-    let mut model = match model_path.extension().and_then(|v| v.to_str()) {
-        Some("gguf") => {
-            let model = gguf_file::Content::read(&mut file).map_err(|e| e.with_path(model_path))?;
-            let mut total_size_in_bytes = 0;
-            for (_, tensor) in model.tensor_infos.iter() {
-                let elem_count = tensor.shape.elem_count();
-                total_size_in_bytes +=
-                    elem_count * tensor.ggml_dtype.type_size() / tensor.ggml_dtype.block_size();
-            }
-            println!(
-                "loaded {:?} tensors ({}) in {:.2}s",
-                model.tensor_infos.len(),
-                &format_size(total_size_in_bytes),
-                start.elapsed().as_secs_f32(),
-            );
-            ModelWeights::from_gguf(model, &mut file, &device)?
-        }
-        Some("ggml" | "bin") | Some(_) | None => {
-            let model = ggml_file::Content::read(&mut file, &device)
-                .map_err(|e| e.with_path(model_path))?;
-            let mut total_size_in_bytes = 0;
-            for (_, tensor) in model.tensors.iter() {
-                let elem_count = tensor.shape().elem_count();
-                total_size_in_bytes +=
-                    elem_count * tensor.dtype().type_size() / tensor.dtype().block_size();
-            }
-            println!(
-                "loaded {:?} tensors ({}) in {:.2}s",
-                model.tensors.len(),
-                &format_size(total_size_in_bytes),
-                start.elapsed().as_secs_f32(),
-            );
-            println!("params: {:?}", model.hparams);
-            let default_gqa = match args.which {
-                Which::L7b
-                | Which::L13b
-                | Which::L7bChat
-                | Which::L13bChat
-                | Which::L7bCode
-                | Which::L13bCode
-                | Which::L34bCode
-                | Which::Leo7b
-                | Which::Leo13b
-                | Which::L8b
-                | Which::SmolLM2_1BInstruct
-                | Which::SmolLM2_360MInstruct
-                | Which::DeepseekR1Llama8b
-                | Which::Phi3 => 1,
-                Which::Mixtral
-                | Which::MixtralInstruct
-                | Which::Mistral7b
-                | Which::Mistral7bInstruct
-                | Which::Mistral7bInstructV02
-                | Which::Zephyr7bAlpha
-                | Which::Zephyr7bBeta
-                | Which::L70b
-                | Which::L70bChat
-                | Which::OpenChat35
-                | Which::Starling7bAlpha => 8,
-            };
-            ModelWeights::from_ggml(model, args.gqa.unwrap_or(default_gqa))?
-        }
-    };
-    println!("model built");
+    // 读取 GGUF 模型内容
+    let model_content =
+        gguf_file::Content::read(&mut file).map_err(|e| e.with_path(&model_path))?;
 
-    let tokenizer = args.tokenizer()?;
+    // 计算模型总大小
+    let mut total_size_in_bytes = 0;
+    for (_, tensor) in model_content.tensor_infos.iter() {
+        let elem_count = tensor.shape.elem_count();
+        total_size_in_bytes +=
+            elem_count * tensor.ggml_dtype.type_size() / tensor.ggml_dtype.block_size();
+    }
+
+    // 打印模型加载信息
+    println!(
+        "已加载 {:?} 个张量 ({}) 耗时 {:.2}s",
+        model_content.tensor_infos.len(),
+        &format_size(total_size_in_bytes),
+        start.elapsed().as_secs_f32(),
+    );
+
+    // 从 GGUF 内容创建模型权重
+    let mut model = ModelWeights::from_gguf(model_content, &mut file, &device)?;
+    println!("模型构建完成");
+
+    // 设置分词器路径并加载
+    let tokenizer_path =
+        std::path::PathBuf::from(format!("{}/{}", SMOLLM2_LOCAL_DIR, SMOLLM2_TOKENIZER_FILE));
+    println!("正在从本地路径加载分词器: {:?}", tokenizer_path);
+    let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(anyhow::Error::msg)?;
+
+    // 创建标记输出流
     let mut tos = TokenOutputStream::new(tokenizer);
+
+    // 处理提示文本选项
     let prompt = match args.prompt.as_deref() {
-        Some("chat") => Prompt::Chat,
-        Some("interactive") => Prompt::Interactive,
-        Some(s) => Prompt::One(s.to_string()),
-        None => Prompt::One(DEFAULT_PROMPT.to_string()),
+        Some("chat") => Prompt::Chat,                    // 聊天模式
+        Some("interactive") => Prompt::Interactive,      // 交互模式
+        Some(s) => Prompt::One(s.to_string()),           // 单次提示
+        None => Prompt::One(DEFAULT_PROMPT.to_string()), // 使用默认提示
     };
 
+    // 用于存储前一轮提示的标记（聊天模式使用）
     let mut pre_prompt_tokens = vec![];
+
+    // 主要生成循环
     for prompt_index in 0.. {
+        // 根据提示类型获取提示文本
         let prompt_str = match &prompt {
-            Prompt::One(prompt) => prompt.clone(),
+            Prompt::One(prompt) => prompt.clone(), // 如果是单次提示，直接使用
             Prompt::Interactive | Prompt::Chat => {
+                // 交互式或聊天模式，从用户获取输入
                 let is_interactive = matches!(prompt, Prompt::Interactive);
                 print!("> ");
                 std::io::stdout().flush()?;
                 let mut prompt = String::new();
                 std::io::stdin().read_line(&mut prompt)?;
+                // 移除末尾的换行符
                 if prompt.ends_with('\n') {
                     prompt.pop();
                     if prompt.ends_with('\r') {
                         prompt.pop();
                     }
                 }
-                if args.which.is_open_chat() {
-                    format!("GPT4 Correct User: {prompt}<|end_of_turn|>GPT4 Correct Assistant:")
-                } else if args.which.is_zephyr() {
-                    if prompt_index == 0 || is_interactive {
-                        format!("<|system|>\n</s>\n<|user|>\n{prompt}</s>\n<|assistant|>",)
-                    } else {
-                        format!("<|user|>\n{prompt}</s>\n<|assistant|>")
-                    }
-                } else if args.which.is_mistral() {
-                    format!("[INST] {prompt} [/INST]")
-                } else if args.which.is_deepseek() {
-                    format!("<｜User｜>{prompt}<｜Assistant｜>")
-                } else {
-                    prompt
-                }
+                prompt // 返回用户输入的提示
             }
         };
+
+        // 打印提示文本
         print!("{}", &prompt_str);
+
+        // 将提示文本编码为标记
         let tokens = tos
             .tokenizer()
             .encode(prompt_str, true)
             .map_err(anyhow::Error::msg)?;
+
+        // 如果启用了 verbose_prompt，则打印提示的每个标记
         if args.verbose_prompt {
             for (token, id) in tokens.get_tokens().iter().zip(tokens.get_ids().iter()) {
                 let token = token.replace('▁', " ").replace("<0x0A>", "\n");
@@ -589,37 +244,53 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
+        // 将当前提示与前一轮提示合并（聊天模式使用）
         let prompt_tokens = [&pre_prompt_tokens, tokens.get_ids()].concat();
+
+        // 计算要生成的标记数量
         let to_sample = args.sample_len.saturating_sub(1);
+
+        // 如果提示加上要生成的标记超过了最大序列长度，则截断提示
         let prompt_tokens = if prompt_tokens.len() + to_sample > model::MAX_SEQ_LEN - 10 {
             let to_remove = prompt_tokens.len() + to_sample + 10 - model::MAX_SEQ_LEN;
             prompt_tokens[prompt_tokens.len().saturating_sub(to_remove)..].to_vec()
         } else {
             prompt_tokens
         };
+
+        // 存储所有生成的标记
         let mut all_tokens = vec![];
+
+        // 创建 logits 处理器，用于从模型输出中采样下一个标记
         let mut logits_processor = {
             let temperature = args.temperature;
+            // 根据温度和采样方法创建采样器
             let sampling = if temperature <= 0. {
-                Sampling::ArgMax
+                Sampling::ArgMax // 如果温度为 0，使用贪婪采样
             } else {
-                match (args.top_k, args.top_p) {
-                    (None, None) => Sampling::All { temperature },
-                    (Some(k), None) => Sampling::TopK { k, temperature },
-                    (None, Some(p)) => Sampling::TopP { p, temperature },
-                    (Some(k), Some(p)) => Sampling::TopKThenTopP { k, p, temperature },
+                match (None, args.top_p) {
+                    (None, None) => Sampling::All { temperature }, // 使用所有 logits 采样
+                    (Some(k), None) => Sampling::TopK { k, temperature }, // Top-K 采样
+                    (None, Some(p)) => Sampling::TopP { p, temperature }, // Top-P (nucleus) 采样
+                    (Some(k), Some(p)) => Sampling::TopKThenTopP { k, p, temperature }, // 结合 Top-K 和 Top-P
                 }
             };
+            // 创建 logits 处理器
             LogitsProcessor::from_sampling(args.seed, sampling)
         };
 
+        // 记录提示处理开始时间
         let start_prompt_processing = std::time::Instant::now();
+
+        // 根据提示获取第一个生成的标记
         let mut next_token = if !args.split_prompt {
+            // 如果不是分割处理提示，将整个提示作为一个批处理
             let input = Tensor::new(prompt_tokens.as_slice(), &device)?.unsqueeze(0)?;
             let logits = model.forward(&input, 0)?;
             let logits = logits.squeeze(0)?;
             logits_processor.sample(&logits)?
         } else {
+            // 如果是分割处理提示，逐个处理每个标记
             let mut next_token = 0;
             for (pos, token) in prompt_tokens.iter().enumerate() {
                 let input = Tensor::new(&[*token], &device)?.unsqueeze(0)?;
@@ -629,33 +300,47 @@ fn main() -> anyhow::Result<()> {
             }
             next_token
         };
+
+        // 计算提示处理时间
         let prompt_dt = start_prompt_processing.elapsed();
+
+        // 将第一个生成的标记添加到结果中
         all_tokens.push(next_token);
+
+        // 输出第一个生成的标记
         if let Some(t) = tos.next_token(next_token)? {
             print!("{t}");
             std::io::stdout().flush()?;
         }
 
-        let eos_token = match args.which {
-            Which::SmolLM2_360MInstruct | Which::SmolLM2_1BInstruct => "<|endoftext|>",
-            Which::L8b => "<|end_of_text|>",
-            Which::DeepseekR1Llama8b => "<｜end▁of▁sentence｜>",
-            _ => match args.which.is_open_chat() {
-                true => "<|end_of_turn|>",
-                false => "</s>",
-            },
-        };
+        // 获取 SmolLM2 模型的 EOS (End of Sequence) 标记
+        let eos_token = *tos
+            .tokenizer()
+            .get_vocab(true)
+            .get("<|endoftext|>")
+            .unwrap();
 
-        let eos_token = *tos.tokenizer().get_vocab(true).get(eos_token).unwrap();
+        // 记录生成开始时间
         let start_post_prompt = std::time::Instant::now();
+
+        // 已生成的标记数和采样的标记数
         let mut sampled = 0;
+        let mut generated_tokens = 0;
+
+        // 主要生成循环
         for index in 0..to_sample {
+            // 将上一个生成的标记作为输入
             let input = Tensor::new(&[next_token], &device)?.unsqueeze(0)?;
+
+            // 获取模型的预测结果
             let logits = model.forward(&input, prompt_tokens.len() + index)?;
             let logits = logits.squeeze(0)?;
+
+            // 应用重复惩罚
             let logits = if args.repeat_penalty == 1. {
-                logits
+                logits // 如果惩罚为 1，不改变 logits
             } else {
+                // 否则，计算惩罚窗口并应用惩罚
                 let start_at = all_tokens.len().saturating_sub(args.repeat_last_n);
                 candle_transformers::utils::apply_repeat_penalty(
                     &logits,
@@ -663,36 +348,66 @@ fn main() -> anyhow::Result<()> {
                     &all_tokens[start_at..],
                 )?
             };
+
+            // 采样下一个标记
             next_token = logits_processor.sample(&logits)?;
+
+            // 将生成的标记添加到结果中
             all_tokens.push(next_token);
+
+            // 输出生成的标记
             if let Some(t) = tos.next_token(next_token)? {
                 print!("{t}");
                 std::io::stdout().flush()?;
             }
+
+            // 更新统计信息
             sampled += 1;
-            if next_token == eos_token {
+            generated_tokens += 1;
+
+            // 每生成 100 个标记，输出一次统计信息
+            if generated_tokens % 100 == 0 {
+                let dt = start_post_prompt.elapsed();
+                print!(
+                    "\x1b[31m$@#现在已经运行了{:?}，已经生成了{}个tokens，平均生成速度是{:.2} token/s!$@#\x1b[0m",
+                    dt,
+                    generated_tokens,
+                    generated_tokens as f64 / dt.as_secs_f64(),
+                );
+            }
+
+            // 只有当生成的token数量等于limited_length时才结束
+            if generated_tokens == args.limited_length {
                 break;
-            };
+            }
+
+            // 移除EOS检测，确保不会因为生成EOS而提前结束
+            // if next_token == eos_token {
+            //     break;
+            // };
         }
+
+        // 解码任何剩余的标记
         if let Some(rest) = tos.decode_rest().map_err(candle::Error::msg)? {
             print!("{rest}");
         }
         std::io::stdout().flush()?;
+
+        // 输出最终统计信息
         let dt = start_post_prompt.elapsed();
-        println!(
-            "\n\n{:4} prompt tokens processed: {:.2} token/s",
-            prompt_tokens.len(),
-            prompt_tokens.len() as f64 / prompt_dt.as_secs_f64(),
-        );
-        println!(
-            "{sampled:4} tokens generated: {:.2} token/s",
-            sampled as f64 / dt.as_secs_f64(),
+        print!(
+            "\x1b[31m$@#现在已经运行了{:?}，已经生成了{}个tokens，平均生成速度是{:.2} token/s!$@#\x1b[0m",
+            dt,
+            generated_tokens,
+            generated_tokens as f64 / dt.as_secs_f64(),
         );
 
+        // 根据提示类型决定是否继续循环或保存历史
         match prompt {
-            Prompt::One(_) => break,
-            Prompt::Interactive => {}
+            Prompt::One(_) => break,  // 单次提示模式，生成完成后退出
+            Prompt::Interactive => {} // 交互模式，继续下一轮
             Prompt::Chat => {
+                // 聊天模式，保存当前对话历史
                 pre_prompt_tokens = [prompt_tokens.as_slice(), all_tokens.as_slice()].concat()
             }
         }

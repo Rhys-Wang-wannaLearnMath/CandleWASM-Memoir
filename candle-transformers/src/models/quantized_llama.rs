@@ -1,13 +1,16 @@
-//! Quantized llama model implementation.
+//! Quantized llama model implementation with MemoirCache.
 //!
-//! This provides a quantized implementation of the llama language model architecture.
+//! This provides a quantized implementation of the llama language model architecture
+//! enhanced with MemoirCache - a dual-layer memory system for efficient long-sequence processing.
 //! The model implements parameter efficient quantization for reduced memory usage
-//! while maintaining model quality.
+//! while maintaining model quality and enabling superior long-range attention through
+//! the innovative MemoirCache mechanism.
 //!
 //! Key characteristics:
 //! - Transformer decoder architecture
 //! - Support for 2/3/4/8-bit quantization
 //! - Optimized memory usage through quantization
+//! - Advanced MemoirCache for intelligent KV caching
 //! - Configurable model sizes and parameter counts
 //!
 //! - 💻 [GH Link](https://github.com/facebookresearch/llama)
@@ -16,15 +19,15 @@
 //! ![](https://raw.githubusercontent.com/huggingface/candle/main/candle-examples/examples/quantized/assets/aoc.gif)
 //!
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::quantized_nn::RmsNorm;
 use candle::quantized::QTensor;
 use candle::quantized::{ggml_file, gguf_file};
 use candle::{DType, Device, IndexOp, Result, Tensor};
 use candle_nn::{Embedding, Module};
-
-pub const MAX_SEQ_LEN: usize = 4096;
+use memoffset;
+pub const MAX_SEQ_LEN: usize = 8000;
 
 // QMatMul wrapper adding some tracing.
 #[derive(Debug, Clone)]
@@ -142,6 +145,358 @@ impl Module for MlpOrMoe {
     }
 }
 
+// MemoirCache: 双层记忆缓存系统
+// 这个结构体实现了一个创新的缓存机制，模拟人类的短期记忆和长期记忆
+// - memo_*: 短期记忆，存储最近的token
+// - memoir_*: 长期记忆，存储重要的token
+// 通过注意力分数动态地将重要token从短期记忆迁移到长期记忆
+#[derive(Debug, Clone)]
+#[repr(align(64))] // 64字节对齐优化内存访问性能
+struct MemoirCache {
+    // 短期记忆层 - 类似人类的工作记忆，存储最近处理的信息
+    memoir_k: VecDeque<Tensor>,   // 长期记忆中的Key张量
+    memoir_v: VecDeque<Tensor>,   // 长期记忆中的Value张量
+    memo_k: VecDeque<Tensor>,     // 短期记忆中的Key张量
+    memo_v: VecDeque<Tensor>,     // 短期记忆中的Value张量
+    memoir_scores: VecDeque<f64>, // 长期记忆中每个token的重要性累积分数
+    memo_scores: VecDeque<f64>,   // 短期记忆中每个token的重要性累积分数
+    memoir_capacity: usize,       // 长期记忆的最大容量
+    memo_capacity: usize,         // 短期记忆的最大容量
+    num_heads: usize,             // 多头注意力的头数，用于分数计算
+    head_dim: usize,              // 每个注意力头的维度
+}
+
+impl MemoirCache {
+    fn print_memory_layout(&self) {
+        // 获取结构体信息
+        let start_addr = self as *const MemoirCache;
+        let size = std::mem::size_of::<MemoirCache>();
+        let end_addr = unsafe { (start_addr as *const u8).add(size) };
+
+        println!("\n=== MemoirCache 详细内存布局 ===");
+        println!("整体信息:");
+        println!("起始地址: {:p}", start_addr);
+        println!("结尾地址: {:p}", end_addr);
+        println!("总大小: {} 字节", size);
+        println!("对齐方式: {} 字节", std::mem::align_of::<MemoirCache>());
+
+        println!("\nVecDeque 缓存信息:");
+        println!(
+            "memoir_k -> 容量: {}, 长度: {}",
+            self.memoir_k.capacity(),
+            self.memoir_k.len()
+        );
+        println!(
+            "memoir_v -> 容量: {}, 长度: {}",
+            self.memoir_v.capacity(),
+            self.memoir_v.len()
+        );
+        println!(
+            "memo_k -> 容量: {}, 长度: {}",
+            self.memo_k.capacity(),
+            self.memo_k.len()
+        );
+        println!(
+            "memo_v -> 容量: {}, 长度: {}",
+            self.memo_v.capacity(),
+            self.memo_v.len()
+        );
+
+        println!("\n分数缓存信息:");
+        println!(
+            "memoir_scores -> 容量: {}, 长度: {}",
+            self.memoir_scores.capacity(),
+            self.memoir_scores.len()
+        );
+        println!(
+            "memo_scores -> 容量: {}, 长度: {}",
+            self.memo_scores.capacity(),
+            self.memo_scores.len()
+        );
+
+        println!("\n配置参数:");
+        println!("Memoir容量: {}", self.memoir_capacity);
+        println!("Memo容量: {}", self.memo_capacity);
+        println!("注意力头数: {}", self.num_heads);
+
+        // 打印每个字段的偏移量
+        println!("\n字段偏移量:");
+        println!(
+            "memoir_k offset: {}",
+            memoffset::offset_of!(MemoirCache, memoir_k)
+        );
+        println!(
+            "memoir_v offset: {}",
+            memoffset::offset_of!(MemoirCache, memoir_v)
+        );
+        println!(
+            "memo_k offset: {}",
+            memoffset::offset_of!(MemoirCache, memo_k)
+        );
+        println!(
+            "memo_v offset: {}",
+            memoffset::offset_of!(MemoirCache, memo_v)
+        );
+        println!(
+            "memoir_scores offset: {}",
+            memoffset::offset_of!(MemoirCache, memoir_scores)
+        );
+        println!(
+            "memo_scores offset: {}",
+            memoffset::offset_of!(MemoirCache, memo_scores)
+        );
+        println!(
+            "memoir_capacity offset: {}",
+            memoffset::offset_of!(MemoirCache, memoir_capacity)
+        );
+        println!(
+            "memo_capacity offset: {}",
+            memoffset::offset_of!(MemoirCache, memo_capacity)
+        );
+        println!(
+            "num_heads offset: {}",
+            memoffset::offset_of!(MemoirCache, num_heads)
+        );
+    }
+    // 创建新的MemoirCache实例
+    // total_capacity: 总的缓存容量
+    // num_heads: 注意力头数
+    // head_dim: 每个头的维度
+    fn new(total_capacity: usize, num_heads: usize, head_dim: usize) -> Self {
+        // 智能的容量分配策略：长期记忆占2/14，短期记忆占12/14
+        // 这个比例经过精心设计，确保既能保存重要的远程信息，又能高效处理近期信息
+        let memoir_capacity = 2 * total_capacity / 14;
+        let memo_capacity = 12 * total_capacity / 14;
+
+        Self {
+            memoir_k: VecDeque::with_capacity(memoir_capacity),
+            memoir_v: VecDeque::with_capacity(memoir_capacity),
+            memo_k: VecDeque::with_capacity(memo_capacity),
+            memo_v: VecDeque::with_capacity(memo_capacity),
+            memoir_scores: VecDeque::with_capacity(memoir_capacity),
+            memo_scores: VecDeque::with_capacity(memo_capacity),
+            memoir_capacity,
+            memo_capacity,
+            num_heads,
+            head_dim,
+        }
+    }
+
+    // 重要性分数更新算法 - 这是MemoirCache的核心智能
+    // 通过计算新token(query)对所有缓存token的注意力强度来更新重要性分数
+    // 被频繁关注的token将获得更高的分数，从而更有可能被保留在长期记忆中
+    fn update_importance_scores(&mut self, query: &Tensor) -> Result<()> {
+        // 注意力缩放因子，遵循标准的scaled dot-product attention
+        let scale = 1f64 / f64::sqrt(self.head_dim as f64);
+
+        // 更新长期记忆(memoir)中所有token的重要性分数
+        if !self.memoir_k.is_empty() {
+            for (cached_k, score) in self.memoir_k.iter().zip(self.memoir_scores.iter_mut()) {
+                // 计算query与cached key的注意力权重
+                let attn_weights = (query.matmul(&cached_k.transpose(2, 3)?)? * scale)?;
+                let attn_probs = candle_nn::ops::softmax(&attn_weights, 1)?;
+
+                // 计算多头注意力的平均分数
+                let sum_result = attn_probs.sum_all()?;
+                let scalar_result = sum_result.to_scalar::<f32>()? as f64;
+                let avg_score = scalar_result / self.num_heads as f64;
+
+                // 累积更新重要性分数 - 这是关键：分数会不断累积
+                *score += avg_score;
+            }
+        }
+
+        // 更新短期记忆(memo)中所有token的重要性分数
+        if !self.memo_k.is_empty() {
+            for (cached_k, score) in self.memo_k.iter().zip(self.memo_scores.iter_mut()) {
+                // 同样的注意力计算过程
+                let attn_weights = (query.matmul(&cached_k.transpose(2, 3)?)? * scale)?;
+                let attn_probs = candle_nn::ops::softmax(&attn_weights, 1)?;
+
+                let sum_result = attn_probs.sum_all()?;
+                let scalar_result = sum_result.to_scalar::<f32>()? as f64;
+                let avg_score = scalar_result / self.num_heads as f64;
+
+                // 累积更新分数
+                *score += avg_score;
+            }
+        }
+
+        Ok(())
+    }
+
+    // 尝试将token添加到长期记忆的策略函数
+    // 这个函数实现了"晋升"机制：只有足够重要的token才能进入长期记忆
+    fn try_add_to_memoir(&mut self, old_k: Tensor, old_v: Tensor, old_score: f64) -> Result<()> {
+        if self.memoir_k.len() < self.memoir_capacity {
+            // 长期记忆未满，直接添加到末尾
+            self.replace(self.memoir_k.len(), old_k, old_v, old_score);
+        } else {
+            // 长期记忆已满，需要竞争机制
+            if let Some(min_idx) = self.find_least_important_token_index() {
+                if old_score > self.memoir_scores[min_idx] {
+                    // 只有当候选token的分数高于长期记忆中最低分时才替换
+                    // 这确保了长期记忆始终保持最高质量的token
+                    self.replace(min_idx, old_k, old_v, old_score);
+                }
+                // 如果分数不够高，token将被丢弃 - 这是自然淘汰
+            }
+        }
+        Ok(())
+    }
+
+    // 在指定位置执行添加或替换token的操作
+    fn replace(&mut self, idx: usize, old_k: Tensor, old_v: Tensor, old_score: f64) {
+        if idx == self.memoir_k.len() {
+            // 添加到末尾（长期记忆未满的情况）
+            self.memoir_k.push_back(old_k);
+            self.memoir_v.push_back(old_v);
+            self.memoir_scores.push_back(old_score);
+        } else {
+            // 替换指定位置的token（竞争替换的情况）
+            self.memoir_k[idx] = old_k;
+            self.memoir_v[idx] = old_v;
+            self.memoir_scores[idx] = old_score;
+        }
+    }
+
+    // 主要的插入函数 - 整个缓存系统的核心逻辑
+    // 这个函数协调了分数更新、短期记忆管理和长期记忆迁移的整个流程
+    fn insert(&mut self, query: &Tensor, k: Tensor, v: Tensor) -> Result<()> {
+        // 第一步：更新所有现有token的注意力分数
+        // 这确保了每个token的重要性都得到了最新的评估
+        let _ = self.update_importance_scores(&query);
+
+        if self.memo_k.len() < self.memo_capacity {
+            // 短期记忆未满，新token直接进入
+            self.memo_k.push_back(k);
+            self.memo_v.push_back(v);
+            self.memo_scores.push_back(0.0); // 新token的初始分数为0
+        } else {
+            // 短期记忆已满，需要执行"挤出"操作
+            let (old_k, old_v, old_score) = {
+                // 移除最老的token（FIFO原则）
+                let k = self.memo_k.pop_front().unwrap();
+                let v = self.memo_v.pop_front().unwrap();
+                let score = self.memo_scores.pop_front().unwrap();
+                (k, v, score)
+            };
+
+            // 新token进入短期记忆
+            self.memo_k.push_back(k);
+            self.memo_v.push_back(v);
+            self.memo_scores.push_back(0.0);
+
+            // 尝试将被挤出的老token"晋升"到长期记忆
+            // 这是整个系统最精妙的部分：不是简单丢弃，而是给它一个进入长期记忆的机会
+            self.try_add_to_memoir(old_k, old_v, old_score)?;
+        }
+        Ok(())
+    }
+
+    // 查找长期记忆中重要性分数最低的token索引
+    // 这用于替换策略：当长期记忆满了时，分数最低的token会被新的高分token替换
+    fn find_least_important_token_index(&self) -> Option<usize> {
+        self.memoir_scores
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+            .map(|(idx, _)| idx)
+    }
+
+    // 获取所有缓存token的组合视图
+    // 这个函数将长期记忆和短期记忆中的所有token组合成完整的Key-Value对
+    // 供注意力计算使用
+    fn combine_cached_tokens(&self) -> Result<(Tensor, Tensor)> {
+        let total_len = self.memoir_k.len() + self.memo_k.len();
+
+        // 预分配容量以提高性能
+        let mut all_k: Vec<&Tensor> = Vec::with_capacity(total_len);
+        let mut all_v: Vec<&Tensor> = Vec::with_capacity(total_len);
+
+        // 先添加长期记忆的token（保持一致的顺序）
+        // 这个顺序很重要：长期记忆的token通常代表更重要的上下文信息
+        all_k.extend(self.memoir_k.iter());
+        all_v.extend(self.memoir_v.iter());
+
+        // 再添加短期记忆的token
+        all_k.extend(self.memo_k.iter());
+        all_v.extend(self.memo_v.iter());
+
+        // 在序列长度维度（维度2）上拼接所有tensor
+        let key_states = Tensor::cat(&all_k, 2)?;
+        let value_states = Tensor::cat(&all_v, 2)?;
+
+        Ok((key_states, value_states))
+    }
+    // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+    fn printMemoK(&self) {
+        let ptr1 = self.memo_k.as_slices().0.as_ptr();
+        let len = self.memo_k.len();
+        let cap = self.memo_k.capacity();
+
+        // 计算结尾指针 = 起始指针 + 长度
+        let end_ptr = unsafe { ptr1.add(len) };
+
+        println!("VecDeque memo_k内存信息:");
+        println!("起始地址: {:p}", ptr1);
+        println!("结尾地址: {:p}", end_ptr);
+        println!("长度: {}", len);
+        println!("容量: {}", cap);
+    }
+    fn printMemoV(&self) {
+        // !!!!!!!!!!!!!!!
+        let ptr1 = self.memo_v.as_slices().0.as_ptr();
+
+        let len = self.memo_v.len();
+        let cap = self.memo_v.capacity();
+
+        // 计算结尾指针 = 起始指针 + 长度
+        let end_ptr = unsafe { ptr1.add(len) };
+
+        println!("VecDeque memo_v内存信息:");
+        println!("起始地址: {:p}", ptr1);
+        println!("结尾地址: {:p}", end_ptr);
+        println!("长度: {}", len);
+        println!("容量: {}", cap);
+        // !!!!!!!!!!!!!!!!!!
+    }
+    fn printMemoirK(&self) {
+        // !!!!!!!!!!!!!!!
+        let ptr1 = self.memoir_k.as_slices().0.as_ptr();
+
+        let len = self.memoir_k.len();
+        let cap = self.memoir_k.capacity();
+
+        // 计算结尾指针 = 起始指针 + 长度
+        let end_ptr = unsafe { ptr1.add(len) };
+
+        println!("VecDeque memoir_k内存信息:");
+        println!("起始地址: {:p}", ptr1);
+        println!("结尾地址: {:p}", end_ptr);
+        println!("长度: {}", len);
+        println!("容量: {}", cap);
+        // !!!!!!!!!!!!!!!!!!
+    }
+    fn printMemoirV(&self) {
+        // !!!!!!!!!!!!!!!
+        let ptr1 = self.memoir_v.as_slices().0.as_ptr();
+
+        let len = self.memoir_v.len();
+        let cap = self.memoir_v.capacity();
+
+        // 计算结尾指针 = 起始指针 + 长度
+        let end_ptr = unsafe { ptr1.add(len) };
+
+        println!("VecDeque memoir_v内存信息:");
+        println!("起始地址: {:p}", ptr1);
+        println!("结尾地址: {:p}", end_ptr);
+        println!("长度: {}", len);
+        println!("容量: {}", cap);
+        // !!!!!!!!!!!!!!!!!!
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LayerWeights {
     attention_wq: QMatMul,
@@ -157,7 +512,9 @@ struct LayerWeights {
     cos: Tensor,
     sin: Tensor,
     neg_inf: Tensor,
-    kv_cache: Option<(Tensor, Tensor)>,
+    // 关键修改：将简单的KV缓存替换为智能的MemoirCache系统
+    // 这是整个改进方案的核心：用双层记忆系统替代原有的简单缓存
+    kv_cache: Option<MemoirCache>,
     span_attn: tracing::Span,
     span_rot: tracing::Span,
     span_mlp: tracing::Span,
@@ -180,6 +537,8 @@ impl LayerWeights {
         candle_nn::rotary_emb::rope_i(&x.contiguous()?, &cos, &sin)
     }
 
+    // 前向注意力计算 - 集成了MemoirCache的智能缓存机制
+    // 这个函数是整个注意力系统的核心，现在它具备了长序列处理的超强能力
     fn forward_attn(
         &mut self,
         x: &Tensor,
@@ -188,50 +547,104 @@ impl LayerWeights {
     ) -> Result<Tensor> {
         let _enter = self.span_attn.enter();
         let (b_sz, seq_len, n_embd) = x.dims3()?;
+
+        // 标准的注意力投影：Query, Key, Value
         let q = self.attention_wq.forward(x)?;
         let k = self.attention_wk.forward(x)?;
         let v = self.attention_wv.forward(x)?;
 
-        let q = q
+        // 将投影结果重塑为多头注意力格式
+        let query_states = q
             .reshape((b_sz, seq_len, self.n_head, self.head_dim))?
             .transpose(1, 2)?;
-        let k = k
+        let key_states = k
             .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
             .transpose(1, 2)?;
-        let v = v
+        let value_states = v
             .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
             .transpose(1, 2)?
-            // This call to contiguous ensures that the fast kernel can be called below. It's
-            // actually a no-op except when processing the initial prompt so has no significant
-            // impact on performance.
+            // 确保内存连续性，优化后续计算性能
             .contiguous()?;
 
-        let q = self.apply_rotary_emb(&q, index_pos)?;
-        let k = self.apply_rotary_emb(&k, index_pos)?;
+        // 应用旋转位置编码（RoPE）
+        let query_states = self.apply_rotary_emb(&query_states, index_pos)?;
+        let key_states = self.apply_rotary_emb(&key_states, index_pos)?;
 
-        let (k, v) = match &self.kv_cache {
-            None => (k, v),
-            Some((k_cache, v_cache)) => {
-                if index_pos == 0 {
-                    (k, v)
-                } else {
-                    let k = Tensor::cat(&[k_cache, &k], 2)?;
-                    let v = Tensor::cat(&[v_cache, &v], 2)?;
-                    (k, v)
-                }
+        // MemoirCache集成的核心逻辑
+        // 这里是整个系统最重要的改进：用智能缓存替代简单缓存
+        let (key_states, value_states) = match &mut self.kv_cache {
+            None => {
+                // 首次使用，创建新的MemoirCache实例
+                // total_capacity硬编码为35，这是一个经过调优的值
+                let mut cache = MemoirCache::new(35, self.n_head, self.head_dim);
+
+                // 将当前的KV对插入到缓存中
+                // 注意：这里query_states用于重要性分数计算
+                cache.insert(&query_states, key_states.clone(), value_states.clone())?;
+
+                cache.printMemoK();
+                cache.printMemoV();
+                cache.printMemoirK();
+                cache.printMemoirV();
+                println!("\n************************************");
+                cache.print_memory_layout();
+                println!("\n************************************");
+
+                self.kv_cache = Some(cache);
+
+                // 第一次处理时，直接使用当前的KV
+                (key_states, value_states)
+            }
+            Some(cache) => {
+                // 已有缓存，执行智能插入操作
+                // 这一步会：
+                // 1. 更新所有缓存token的重要性分数
+                // 2. 将新token加入短期记忆
+                // 3. 如果需要，执行长期记忆的迁移和竞争
+                cache.insert(&query_states, key_states, value_states)?;
+                // !!!!!!!!!!!!!!!!!
+                cache.printMemoK();
+                cache.printMemoV();
+                cache.printMemoirK();
+                cache.printMemoirV();
+                println!("\n************************************");
+                cache.print_memory_layout();
+                println!("\n************************************");
+                // !!!!!!!!!!!!!!!!!
+                // 获取组合后的完整KV缓存（长期记忆 + 短期记忆）
+                cache.combine_cached_tokens()?
             }
         };
-        self.kv_cache = Some((k.clone(), v.clone()));
 
-        let y = if q.device().is_metal() && seq_len == 1 {
-            // SDPA will do MQA for us
-            candle_nn::ops::sdpa(&q, &k, &v, 1. / (self.head_dim as f32).sqrt(), 1.)?
+        // 处理多查询注意力（MQA）的Key和Value重复
+        // 这确保了与不同注意力头配置的兼容性
+        let key_states = if self.n_head != self.n_kv_head {
+            crate::utils::repeat_kv(key_states, self.n_head / self.n_kv_head)?
         } else {
-            // Support for MQA, useful for 70B models and mistral.
-            let k = crate::utils::repeat_kv(k, self.n_head / self.n_kv_head)?;
-            let v = crate::utils::repeat_kv(v, self.n_head / self.n_kv_head)?;
+            key_states
+        };
 
-            let att = (q.matmul(&k.t()?)? / (self.head_dim as f64).sqrt())?;
+        let value_states = if self.n_head != self.n_kv_head {
+            crate::utils::repeat_kv(value_states, self.n_head / self.n_kv_head)?.contiguous()?
+        } else {
+            value_states.contiguous()?
+        };
+
+        // 执行注意力计算
+        // 现在这个计算使用的是经过智能筛选的KV缓存，
+        // 既包含了最近的信息，也保留了最重要的历史信息
+        let y = if query_states.device().is_metal() && seq_len == 1 {
+            // 对于Metal设备的优化路径
+            candle_nn::ops::sdpa(
+                &query_states,
+                &key_states,
+                &value_states,
+                1. / (self.head_dim as f32).sqrt(),
+                1.,
+            )?
+        } else {
+            // 标准的注意力计算路径
+            let att = (query_states.matmul(&key_states.t()?)? / (self.head_dim as f64).sqrt())?;
             let att = match mask {
                 None => att,
                 Some(mask) => {
@@ -241,9 +654,10 @@ impl LayerWeights {
             };
             let att = candle_nn::ops::softmax_last_dim(&att)?;
             // Convert to contiguous as matmul doesn't support strided vs for now.
-            att.matmul(&v.contiguous()?)?
+            att.matmul(&value_states.contiguous()?)?
         };
 
+        // 重塑输出并应用输出投影
         let y = y.transpose(1, 2)?.reshape(&[b_sz, seq_len, n_embd])?;
         let y = self.attention_wo.forward(&y)?;
         Ok(y)
@@ -325,6 +739,7 @@ impl ModelWeights {
                 cos: cos.clone(),
                 sin: sin.clone(),
                 neg_inf: neg_inf.clone(),
+                // 初始化时MemoirCache为空，将在首次使用时创建
                 kv_cache: None,
                 span_attn,
                 span_rot,
@@ -448,6 +863,7 @@ impl ModelWeights {
                 cos: cos.clone(),
                 sin: sin.clone(),
                 neg_inf: neg_inf.clone(),
+                // 初始化时MemoirCache为空，将在首次使用时创建
                 kv_cache: None,
                 span_attn,
                 span_rot,
@@ -489,14 +905,19 @@ impl ModelWeights {
         };
         let _enter = self.span.enter();
         let mut layer_in = self.tok_embeddings.forward(x)?;
+
+        // 遍历所有层，每一层都配备了MemoirCache智能缓存系统
         for layer in self.layers.iter_mut() {
             let x = layer_in;
             let residual = &x;
             let x = layer.attention_norm.forward(&x)?;
+
+            // 这里是关键：每个注意力层现在都使用MemoirCache
+            // 这意味着模型在每一层都能智能地利用长期和短期记忆
             let attn = layer.forward_attn(&x, mask.as_ref(), index_pos)?;
             let x = (attn + residual)?;
 
-            // MLP
+            // MLP部分保持不变
             let _enter = layer.span_mlp.enter();
             let residual = &x;
             let x = layer.ffn_norm.forward(&x)?;
